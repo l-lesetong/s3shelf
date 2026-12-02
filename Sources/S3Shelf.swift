@@ -35,6 +35,8 @@ struct ShelfSettings: View {
                 .tabItem { Label("详情缓存", systemImage: "internaldrive") }
             TransferSettings(model: model)
                 .tabItem { Label("传输", systemImage: "arrow.up.arrow.down") }
+            UpdateSettings()
+                .tabItem { Label("更新", systemImage: "arrow.down.circle") }
         }
         .frame(width: 500, height: 255)
         .preferredColorScheme(appearance.colorScheme)
@@ -1075,6 +1077,12 @@ private struct ConnectionEditor: View {
                 Picker("身份验证", selection: $draft.auth) {
                     ForEach(Connection.Auth.allCases) { auth in Text(auth.title).tag(auth) }
                 }
+                if draft.auth != .anonymous {
+                    Picker("签名版本", selection: $draft.signature) {
+                        Text("V4（默认）").tag(Connection.Signature.v4)
+                        Text("V2（兼容旧端点）").tag(Connection.Signature.v2)
+                    }
+                }
                 if draft.auth == .profile {
                     LabeledContent("AWS Profile") {
                         HStack {
@@ -1370,13 +1378,18 @@ struct TransfersView: View {
                                         Text("\(remote.source.display) → \(remote.destination.display)")
                                             .font(.caption).lineLimit(2).foregroundStyle(.secondary).textSelection(.enabled)
                                         if let stats = transfer.remoteStats {
-                                            Text(stats.summary(running: transfer.status == .running, syncing: remote.mode == .sync))
-                                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            if transfer.status == .running {
+                                                Text(stats.activity).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            let summary = stats.summary(running: transfer.status == .running, syncing: remote.mode == .sync)
+                                            if !summary.isEmpty {
+                                                Text(summary).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            }
                                             if transfer.status == .running, let fraction = stats.fraction {
                                                 ProgressView(value: fraction).controlSize(.small).accessibilityLabel("传输字节进度")
                                             }
                                         } else if transfer.status == .running {
-                                            Text("正在连接或比较对象…").font(.caption).foregroundStyle(.secondary)
+                                            Text("正在准备连接…").font(.caption).foregroundStyle(.secondary)
                                         }
                                     }
                                     if !transfer.detail.isEmpty {

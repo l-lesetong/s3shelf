@@ -14,7 +14,6 @@ struct RemoteTransferLocation: Codable, Sendable {
 
     var uri: String { Engine.s3URI(bucket, prefix) }
     var display: String { "\(connection.name) · \(uri)" }
-    var path: String { prefix.isEmpty ? bucket : "\(bucket)/\(prefix.dropLast())" }
 
     func overlaps(_ other: Self) -> Bool {
         guard bucket == other.bucket,
@@ -79,6 +78,17 @@ struct RemoteTransferStats: Codable, Sendable {
     let speed: Double
     let deletes: Int64
     let errors: Int64
+    let listed: Int64?
+    let elapsedTime: Double?
+    let shelfSourceListed: Int64?
+    let shelfTargetListed: Int64?
+
+    var activity: String {
+        if totalTransfers > transfers { return "正在传输对象" }
+        if totalChecks > 0 || listed ?? 0 > 0 { return "正在扫描和比对" }
+        if elapsedTime ?? 0 >= 10 { return "仍在等待存储端返回首批清单" }
+        return "正在读取源端和目标端清单"
+    }
 
     var fraction: Double? {
         guard totalBytes > 0 else { return nil }
@@ -88,7 +98,16 @@ struct RemoteTransferStats: Codable, Sendable {
     func summary(running: Bool, syncing: Bool) -> String {
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
         let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .binary)
-        var fields = ["对比 \(checks)/\(totalChecks)", "传输 \(transfers)/\(totalTransfers)", "\(size) / \(total)"]
+        var fields: [String] = []
+        if let shelfSourceListed, let shelfTargetListed, shelfSourceListed + shelfTargetListed > 0,
+           listed == shelfSourceListed + shelfTargetListed {
+            fields.append("扫描源端 \(shelfSourceListed) / 目标端 \(shelfTargetListed)")
+        } else if let listed, listed > 0 {
+            fields.append("已扫描 \(listed) 项")
+        }
+        if !running || totalChecks > 0 || totalTransfers > 0 {
+            fields += ["对比 \(checks)/\(totalChecks)", "传输 \(transfers)/\(totalTransfers)", "\(size) / \(total)"]
+        }
         if running, speed.isFinite, speed > 0, speed < Double(Int64.max) {
             fields.append(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .binary) + "/s")
         }
@@ -133,7 +152,7 @@ enum RcloneEngine {
         }
 
         let base = Engine.profileEnvironment()
-        var environment = base.filter { !$0.key.hasPrefix("RCLONE_") }
+        var environment = base.filter { !$0.key.hasPrefix("RCLONE_") && $0.key != "S3SHELF_STREAM_COPY" }
         // Application connections own endpoint selection, including when two profiles share an environment.
         environment["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] = "true"
         let size = job.chunkMiB ?? preferences.partMiB
@@ -146,10 +165,13 @@ enum RcloneEngine {
                                            multipart: (chunk, cutoff, size > 32 ? 1 : 4))
         var arguments = [job.mode.rawValue, "--config=/dev/null", "--use-json-log", "--log-level=NOTICE",
                          "--stats=1s", "--stats-log-level=NOTICE", "--disable=Copy", "--s3-no-check-bucket",
-                         "--multi-thread-streams=0"]
-        if size > 128 { arguments.append("--transfers=1") }
+                         "--multi-thread-streams=0", "--contimeout=15s", "--transfers=\(preferences.concurrency)"]
         if job.metadata { arguments.append("--metadata") }
         if job.mode == .sync { arguments.append("--delete-after") }
+        else {
+            environment["S3SHELF_STREAM_COPY"] = "1"
+            arguments.append("--no-unicode-normalization")
+        }
         let taskLimit = job.bandwidthMiB.map { Int64($0 * 1_048_576) }
         if let bytes = [preferences.bytesPerSecond, taskLimit].compactMap({ $0 }).min() {
             arguments.append("--bwlimit=\(bytes)B")
@@ -187,6 +209,7 @@ enum RcloneEngine {
             "TYPE": "s3", "PROVIDER": connection.endpoint.isEmpty ? "AWS" : "Other",
             "ENV_AUTH": String(connection.auth == .profile), "REGION": region, "ENDPOINT": connection.endpoint,
             "FORCE_PATH_STYLE": String(pathStyle), "REQUESTER_PAYS": String(connection.requesterPays),
+            "V2_AUTH": String(connection.auth != .anonymous && connection.signature == .v2),
             "ACCESS_KEY_ID": "", "SECRET_ACCESS_KEY": "", "SESSION_TOKEN": ""
         ]
         if connection.auth == .profile, !connection.profile.isEmpty { options["PROFILE"] = connection.profile }
@@ -214,7 +237,7 @@ enum RcloneEngine {
             let escaped = ca.replacingOccurrences(of: "'", with: "''")
             remote += ",override.ca_cert='\(escaped)'"
         }
-        return "\(remote):\(location.path)"
+        return "\(remote):\(location.bucket)/\(location.prefix)"
     }
 
     private static func csvQuote(_ value: String) -> String {

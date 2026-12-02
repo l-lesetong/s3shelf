@@ -1,0 +1,84 @@
+--- a/backend/s3/v2sign.go
++++ b/backend/s3/v2sign.go
+@@ -7,7 +7,9 @@
+ 	"crypto/hmac"
+ 	"crypto/sha1"
+ 	"encoding/base64"
++	"fmt"
+ 	"net/http"
++	"net/url"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -21,6 +23,7 @@
+ 	"delete":                       {},
+ 	"acl":                          {},
+ 	"location":                     {},
++	"tagging":                      {},
+ 	"logging":                      {},
+ 	"notification":                 {},
+ 	"partNumber":                   {},
+@@ -52,13 +55,36 @@
+ // Bodged up to compile with AWS SDK v2
+ func (v2 *v2Signer) SignHTTP(ctx context.Context, credentials aws.Credentials, req *http.Request, payloadHash string, service string, region string, signingTime time.Time, optFns ...func(*v4signer.SignerOptions)) error {
+ 	// Set date
+-	date := time.Now().UTC().Format(time.RFC1123)
++	date := signingTime.UTC().Format(http.TimeFormat)
+ 	req.Header.Set("Date", date)
++	req.Header.Del("X-Amz-Date")
++	req.Header.Del("X-Amz-Security-Token")
++	if credentials.SessionToken != "" {
++		req.Header.Set("X-Amz-Security-Token", credentials.SessionToken)
++	}
++	if !credentials.HasKeys() {
++		return fmt.Errorf("S3 Signature V2 requires AWS credentials")
++	}
+ 
+ 	// Sort out URI
+ 	uri := req.URL.EscapedPath()
+ 	if uri == "" {
+ 		uri = "/"
++	}
++
++	if !v2.opt.ForcePathStyle {
++		host := req.URL.Hostname()
++		base := ""
++		if endpoint, err := url.Parse(v2.opt.Endpoint); err == nil {
++			base = endpoint.Hostname()
++		}
++		if base != "" && strings.HasSuffix(host, "."+base) {
++			uri = "/" + strings.TrimSuffix(host, "."+base) + uri
++		} else if base == "" {
++			if service := strings.Index(host, ".s3"); service > 0 {
++				uri = "/" + host[:service] + uri
++			}
++		}
+ 	}
+ 
+ 	// Look through headers of interest
+@@ -75,7 +101,9 @@
+ 			contentType = v[0]
+ 		default:
+ 			if strings.HasPrefix(k, "x-amz-") {
+-				tmpHeadersToSign[k] = v
++				for _, value := range v {
++					tmpHeadersToSign[k] = append(tmpHeadersToSign[k], strings.TrimSpace(value))
++				}
+ 			}
+ 		}
+ 	}
+@@ -118,12 +146,12 @@
+ 
+ 	// Make signature
+ 	payload := req.Method + "\n" + md5 + "\n" + contentType + "\n" + date + "\n" + joinedHeadersToSign + uri
+-	hash := hmac.New(sha1.New, []byte(v2.opt.SecretAccessKey))
++	hash := hmac.New(sha1.New, []byte(credentials.SecretAccessKey))
+ 	_, _ = hash.Write([]byte(payload))
+ 	signature := make([]byte, base64.StdEncoding.EncodedLen(hash.Size()))
+ 	base64.StdEncoding.Encode(signature, hash.Sum(nil))
+ 
+ 	// Set signature in request
+-	req.Header.Set("Authorization", "AWS "+v2.opt.AccessKeyID+":"+string(signature))
++	req.Header.Set("Authorization", "AWS "+credentials.AccessKeyID+":"+string(signature))
+ 	return nil
+ }

@@ -1,4 +1,6 @@
 .DS_Store
+/.s3shelf-build-version
+/.s3shelf-build-version.*
 /build/
 /outputs/
 /work/

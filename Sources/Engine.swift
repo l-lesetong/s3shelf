@@ -3,6 +3,10 @@ import Foundation
 import Security
 
 struct Connection: Codable, Identifiable, Equatable, Sendable {
+    enum Signature: String, Codable {
+        case v4, v2
+    }
+
     enum Auth: String, Codable, CaseIterable, Identifiable {
         case profile, keys, anonymous
         var id: Self { self }
@@ -17,6 +21,11 @@ struct Connection: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var name = "AWS 默认连接"
     var auth = Auth.profile
+    private var storedSignature: Signature?
+    var signature: Signature {
+        get { storedSignature ?? .v4 }
+        set { storedSignature = newValue == .v4 ? nil : newValue }
+    }
     var profile = ""
     var region = ""
     var endpoint = ""
@@ -389,12 +398,18 @@ enum Engine {
                 if let maxAttempts { environment["AWS_MAX_ATTEMPTS"] = String(maxAttempts) }
                 var flags = ["--no-cli-pager", "--no-cli-auto-prompt"]
                 let subcommand = arguments.dropFirst().first ?? ""
+                let service = arguments.first ?? ""
+                let legacySigning = connection?.signature == .v2 && connection?.auth != .anonymous
+                let useV2 = legacySigning && (service == "s3" || service == "s3api")
+                if legacySigning && ["s3control", "s3outposts", "s3tables", "s3vectors", "s3files"].contains(service) {
+                    throw ShelfError("此服务需要 V4 签名。请在连接设置中切换到 V4。")
+                }
                 let captureServiceErrors = arguments.first == "s3api" &&
                     (subcommand.hasSuffix("-tagging") || commandsWithServiceErrors.contains(subcommand))
                 if response != nil || captureServiceErrors { flags.append("--debug") }
                 var temporary: URL?
                 defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
-                if inputJSON != nil || connection?.auth == .keys || connection?.pathStyle == true || !transferSettings.isEmpty {
+                if inputJSON != nil || connection?.auth == .keys || connection?.pathStyle == true || !transferSettings.isEmpty || useV2 {
                     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                            attributes: [.posixPermissions: 0o700])
@@ -418,7 +433,7 @@ enum Engine {
                     }
                     if connection.auth == .profile, !connection.profile.isEmpty { flags.append("--profile=\(connection.profile)") }
                     if connection.auth == .anonymous { flags.append("--no-sign-request") }
-                    if (connection.auth == .keys || connection.pathStyle || !transferSettings.isEmpty), let directory = temporary {
+                    if (connection.auth == .keys || connection.pathStyle || !transferSettings.isEmpty || useV2), let directory = temporary {
                         let config = directory.appendingPathComponent("config")
                         var content = "[default]\n"
                         let usesProfile = connection.auth == .profile || connection.auth == .anonymous && !connection.pathStyle
@@ -442,12 +457,22 @@ enum Engine {
                         if connection.auth == .profile, connection.pathStyle {
                             overrides["addressing_style"] = "path"
                         }
+                        if useV2 && service == "s3" && (subcommand == "cp" || subcommand == "sync") {
+                            overrides["preferred_transfer_client"] = "classic"
+                        }
                         let selectedProfile = connection.auth == .profile && !connection.profile.isEmpty ? connection.profile
                             : environment["AWS_PROFILE"] ?? environment["AWS_DEFAULT_PROFILE"]
                         let profileFlags = selectedProfile.map { ["--profile=\($0)"] } ?? []
                         for (key, value) in overrides.sorted(by: { $0.key < $1.key }) {
                             let args = ["configure", "set", "s3.\(key)", value] + profileFlags
                             _ = try Child().run(executable(), args, environment, nil)
+                        }
+                        if useV2 {
+                            try enableV2(in: config)
+                            environment["S3SHELF_SIGV2_ENDPOINT"] = endpointOverride ? connection.endpoint : ""
+                            environment["AWS_REQUEST_CHECKSUM_CALCULATION"] = "when_required"
+                            environment["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_required"
+                            environment["AWS_S3_DISABLE_EXPRESS_SESSION_AUTH"] = "true"
                         }
                     }
                     if connection.auth == .keys {
@@ -463,6 +488,23 @@ enum Engine {
                                      throttledDownload: throttledDownload)
             }.value
         } onCancel: { child.stop() }
+    }
+
+    private static func enableV2(in config: URL) throws {
+        guard let plugin = Bundle.main.resourceURL?.appendingPathComponent("aws-cli-plugins/s3shelf_sigv2.py"),
+              FileManager.default.isReadableFile(atPath: plugin.path) else {
+            throw ShelfError("应用缺少 S3 V2 签名组件，请使用完整的 s3Shelf 安装包。")
+        }
+        let directory = config.deletingLastPathComponent()
+        guard directory.path.rangeOfCharacter(from: .newlines) == nil else {
+            throw ShelfError("应用路径包含换行，无法使用 V2 签名。")
+        }
+        try FileManager.default.copyItem(at: plugin, to: directory.appendingPathComponent(plugin.lastPathComponent))
+        let original = try String(contentsOf: config, encoding: .utf8)
+        let pluginSection = #"(?m)^[\t ]*\[plugins\][\t ]*(?:[#;][^\r\n]*)?(?:\r?\n|$)[\s\S]*?(?=^[\t ]*\[|\z)"#
+        let profiles = original.replacingOccurrences(of: pluginSection, with: "", options: .regularExpression)
+        let content = profiles + "\n[plugins]\ncli_legacy_plugin_path = \(directory.path)\ns3shelf_sigv2 = s3shelf_sigv2\n"
+        try Data(content.utf8).write(to: config, options: .atomic)
     }
 
     static func json<T: Decodable>(_ type: T.Type, _ arguments: [String], connection: Connection) async throws -> T {
