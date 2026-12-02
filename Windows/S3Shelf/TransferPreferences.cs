@@ -13,26 +13,34 @@ namespace S3Shelf
         private const string Key = @"HKEY_CURRENT_USER\Software\s3Shelf";
         private const string Setting = "Transfers";
         private const long MiB = 1024L * 1024;
+        internal const int DefaultConcurrency = 4;
+        internal const int MaxConcurrency = 32;
         internal int PartMiB { get; }
+        internal int Concurrency { get; }
         internal decimal LimitMiB { get; }
         internal long PartBytes => PartMiB * MiB;
         internal long BytesPerSecond => (long)(LimitMiB * MiB);
 
-        internal TransferPreferences(int partMiB = 8, decimal limitMiB = 0)
+        internal TransferPreferences(int partMiB = 8, decimal limitMiB = 0, int concurrency = DefaultConcurrency)
         {
             PartMiB = partMiB;
             LimitMiB = limitMiB;
+            Concurrency = concurrency;
         }
 
         internal static TransferPreferences Load()
         {
             try
             {
-                if (Registry.GetValue(Key, Setting, null) is string[] values && values.Length == 2 &&
+                if (Registry.GetValue(Key, Setting, null) is string[] values && (values.Length == 2 || values.Length == 3) &&
                     int.TryParse(values[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var part) && part >= 5 && part <= 5120 &&
                     decimal.TryParse(values[1], NumberStyles.Number, CultureInfo.InvariantCulture, out var limit) &&
                     limit >= 0 && limit <= 1000000)
-                    return new TransferPreferences(part, limit);
+                {
+                    var concurrency = values.Length == 3 && int.TryParse(values[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) &&
+                        count >= 1 && count <= MaxConcurrency ? count : DefaultConcurrency;
+                    return new TransferPreferences(part, limit, concurrency);
+                }
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                 error is System.Security.SecurityException) { }
@@ -40,7 +48,8 @@ namespace S3Shelf
         }
 
         internal void Save() => Registry.SetValue(Key, Setting,
-            new[] { PartMiB.ToString(CultureInfo.InvariantCulture), LimitMiB.ToString(CultureInfo.InvariantCulture) });
+            new[] { PartMiB.ToString(CultureInfo.InvariantCulture), LimitMiB.ToString(CultureInfo.InvariantCulture),
+                Concurrency.ToString(CultureInfo.InvariantCulture) });
     }
 
     internal sealed class TransferPacer

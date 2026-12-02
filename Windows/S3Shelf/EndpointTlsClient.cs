@@ -8,13 +8,13 @@ using Amazon.S3.Internal;
 
 namespace S3Shelf
 {
-    internal sealed class EndpointTlsClient : AmazonS3Client
+    internal sealed class EndpointTlsClient : S3SigningClient
     {
         private static readonly RemoteCertificateValidationCallback SkipCertificateValidation =
             (sender, certificate, chain, errors) => certificate != null;
 
-        internal EndpointTlsClient(AWSCredentials credentials, AmazonS3Config config, Uri endpoint, EndpointCaBundle caBundle)
-            : base(credentials, config)
+        internal EndpointTlsClient(AWSCredentials credentials, AmazonS3Config config, Uri endpoint, EndpointCaBundle caBundle, bool useV2)
+            : base(credentials, config, useV2)
         {
             var validate = caBundle == null ? SkipCertificateValidation : new RemoteCertificateValidationCallback(caBundle.Validate);
             var factory = new EndpointRequestFactory(endpoint, !config.ForcePathStyle, validate);

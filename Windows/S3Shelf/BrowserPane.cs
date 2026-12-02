@@ -146,12 +146,16 @@ namespace S3Shelf
             var context = new ContextMenuStrip();
             var download = context.Items.Add("下载…", null, (sender, args) => window.Download());
             var copy = context.Items.Add("复制 S3 URI", null, (sender, args) => window.CopyUri());
+            var sync = new ToolStripMenuItem("同步");
+            sync.DropDownItems.Add("S3 → S3 · Copy 复制…", null, async (sender, args) => await window.CopyToS3Async());
+            context.Items.Add(sync);
             var delete = context.Items.Add("删除对象…", null, async (sender, args) => await window.DeleteObjectAsync());
             void UpdateObjectMenu()
             {
                 window.ActivatePane(this);
                 download.Enabled = Selected != null && !Selected.Folder;
                 copy.Enabled = HasBucket;
+                sync.Enabled = HasBucket && !window.TransferActive;
                 delete.Enabled = CanWrite && download.Enabled;
                 Theme.TintMenu(context);
             }

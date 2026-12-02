@@ -13,6 +13,7 @@ using Amazon.S3;
 namespace S3Shelf
 {
     public enum Authentication { AccessKeys, AwsProfile, Anonymous }
+    public enum S3Signature { V4, V2 }
 
     public sealed class Connection
     {
@@ -26,6 +27,7 @@ namespace S3Shelf
         public bool RequesterPays { get; set; }
         public bool PathStyle { get; set; }
         public Authentication Authentication { get; set; }
+        public S3Signature Signature { get; set; }
         public string ProtectedCredentials { get; set; } = "";
 
         [XmlIgnore]
@@ -56,15 +58,13 @@ namespace S3Shelf
 
         internal AmazonS3Client Open()
         {
-            CredentialProfile profile = null;
+            var profile = FindProfile();
             AWSCredentials credentials;
             if (Authentication == Authentication.AwsProfile)
             {
-                var profileName = string.IsNullOrWhiteSpace(Profile) ? "default" : Profile.Trim();
                 var chain = new CredentialProfileStoreChain();
-                if (!chain.TryGetProfile(profileName, out profile) ||
-                    !AWSCredentialsFactory.TryGetAWSCredentials(profile, chain, out credentials))
-                    throw new InvalidOperationException("找不到可用的 AWS Profile「" + profileName + "」。");
+                if (profile == null || !AWSCredentialsFactory.TryGetAWSCredentials(profile, chain, out credentials))
+                    throw new InvalidOperationException("找不到可用的 AWS Profile「" + ProfileName + "」。");
             }
             else if (Authentication == Authentication.Anonymous) credentials = new AnonymousAWSCredentials();
             else
@@ -79,21 +79,35 @@ namespace S3Shelf
             var endpoint = string.IsNullOrWhiteSpace(Endpoint) ? null : ParseEndpoint(Endpoint.Trim());
             if (endpoint == null && !string.IsNullOrWhiteSpace(Endpoint))
                 throw new InvalidOperationException("请输入有效的 HTTP 或 HTTPS 端点。");
-            var config = new AmazonS3Config { ForcePathStyle = PathStyle };
+            var useV2 = Authentication != Authentication.Anonymous && Signature == S3Signature.V2;
+            var config = new AmazonS3Config { ForcePathStyle = PathStyle, DisableS3ExpressSessionAuth = useV2 };
             if (endpoint == null) config.RegionEndpoint = RegionEndpoint.GetBySystemName(region);
             else
             {
                 config.ServiceURL = Endpoint.Trim();
                 config.AuthenticationRegion = region;
+            }
+            if (endpoint != null || useV2)
+            {
                 config.RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED;
                 config.ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED;
             }
             if (endpoint?.Scheme == Uri.UriSchemeHttps && (SkipTlsVerification || !string.IsNullOrWhiteSpace(CaBundle)))
-                return new EndpointTlsClient(credentials, config, endpoint, SkipTlsVerification ? null : EndpointCaBundle.Load(CaBundle));
+                return new EndpointTlsClient(credentials, config, endpoint, SkipTlsVerification ? null : EndpointCaBundle.Load(CaBundle), useV2);
+            if (useV2) return new S3SigningClient(credentials, config, true);
             return new AmazonS3Client(credentials, config);
         }
 
-        private string ResolveRegion(CredentialProfile profile) =>
+        internal string ProfileName => string.IsNullOrWhiteSpace(Profile) ? "default" : Profile.Trim();
+
+        internal CredentialProfile FindProfile()
+        {
+            if (Authentication != Authentication.AwsProfile) return null;
+            var chain = new CredentialProfileStoreChain();
+            return chain.TryGetProfile(ProfileName, out var profile) ? profile : null;
+        }
+
+        internal string ResolveRegion(CredentialProfile profile) =>
             new[] { Region, Environment.GetEnvironmentVariable("AWS_REGION"),
                 Environment.GetEnvironmentVariable("AWS_DEFAULT_REGION"), profile?.Region?.SystemName }
                 .FirstOrDefault(region => !string.IsNullOrWhiteSpace(region))?.Trim() ?? "us-east-1";

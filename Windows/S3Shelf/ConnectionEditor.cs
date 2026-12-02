@@ -13,6 +13,7 @@ namespace S3Shelf
         };
         private readonly TextBox name = new TextBox();
         private readonly ComboBox auth = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat };
+        private readonly ComboBox signature = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat };
         private readonly TextBox access = new TextBox();
         private readonly TextBox secret = new TextBox { UseSystemPasswordChar = true };
         private readonly TextBox token = new TextBox { UseSystemPasswordChar = true };
@@ -90,11 +91,15 @@ namespace S3Shelf
             };
             auth.Items.AddRange(new object[] { "访问密钥", "AWS Profile", "匿名" });
             auth.SelectedIndex = (int)(value?.Authentication ?? Authentication.AccessKeys);
+            Theme.Paint(signature, Fill.Surface);
+            signature.Items.AddRange(new object[] { "V4（默认）", "V2（兼容旧端点）" });
+            signature.SelectedIndex = value?.Signature == S3Signature.V2 ? 1 : 0;
 
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 156));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             AddInput("连接名称", name);
             AddField("身份验证", auth, auth);
+            var signatureRow = AddField("签名版本", signature, signature);
             var accessRow = AddInput("Access Key ID", access);
             var secretRow = AddInput("Secret Access Key", secret);
             var tokenRow = AddInput("Session Token（可选）", token);
@@ -170,6 +175,7 @@ namespace S3Shelf
             {
                 fields.SuspendLayout();
                 var method = (Authentication)auth.SelectedIndex;
+                foreach (var control in signatureRow) control.Visible = method != Authentication.Anonymous;
                 foreach (var control in accessRow) control.Visible = method == Authentication.AccessKeys;
                 foreach (var control in secretRow) control.Visible = method == Authentication.AccessKeys;
                 foreach (var control in tokenRow) control.Visible = method == Authentication.AccessKeys;
@@ -292,6 +298,7 @@ namespace S3Shelf
                 {
                     Name = name.Text.Trim(),
                     Authentication = method,
+                    Signature = signature.SelectedIndex == 1 ? S3Signature.V2 : S3Signature.V4,
                     Profile = string.IsNullOrWhiteSpace(profile.Text) ? "default" : profile.Text.Trim(),
                     Region = region.Text.Trim(),
                     Endpoint = url.TrimEnd('/'),

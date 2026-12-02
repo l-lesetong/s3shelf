@@ -64,6 +64,59 @@ try {
             Get-Content -LiteralPath $notice.FullName -Raw | Add-Content -LiteralPath $notices -Encoding UTF8
         }
     }
+    $go = (Get-Command go -ErrorAction Stop).Source
+    $git = (Get-Command git -ErrorAction Stop).Source
+    $engine = Join-Path (Split-Path $PSScriptRoot -Parent) 'Tools/rclone-s3'
+    $source = Join-Path $scratch 'rclone-source'
+    $moduleFile = Join-Path $scratch 'rclone-build.mod'
+    $savedGoEnvironment = @{}
+    foreach ($variable in @('GOWORK', 'GOOS', 'GOARCH', 'CGO_ENABLED')) {
+        $savedGoEnvironment[$variable] = [Environment]::GetEnvironmentVariable($variable)
+    }
+    Push-Location $engine
+    try {
+        $env:GOWORK = 'off'
+        $env:GOOS = 'windows'
+        $env:CGO_ENABLED = '0'
+        & $go mod download github.com/rclone/rclone
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download rclone source.' }
+        $module = & $go list -mod=readonly -m -f '{{.Dir}}' github.com/rclone/rclone
+        if ($LASTEXITCODE -ne 0) { throw 'Could not find rclone source.' }
+        Copy-Item -LiteralPath $module -Destination $source -Recurse
+        # Go caches modules read-only. The copied Linux/macOS directories also need write access for git apply.
+        if ([Environment]::OSVersion.Platform -eq 'Win32NT') { & attrib -R (Join-Path $source '*') /S /D }
+        else { & chmod -R u+w $source }
+        & $git -C $source apply (Join-Path $engine 'v2sign.patch') (Join-Path $engine 'stream-copy.patch')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not apply s3Shelf rclone changes.' }
+        Copy-Item -Path (Join-Path $engine 'overlay/*') -Destination $source -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $engine 'go.mod') -Destination $moduleFile
+        Copy-Item -LiteralPath (Join-Path $engine 'go.sum') -Destination (Join-Path $scratch 'rclone-build.sum')
+        & $go mod edit -modfile $moduleFile -replace "github.com/rclone/rclone=$source"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure rclone dependency.' }
+        $modules = foreach ($arch in @('amd64', '386')) {
+            $env:GOARCH = $arch
+            & $go build -mod=readonly -modfile $moduleFile -trimpath '-ldflags=-s -w -X github.com/rclone/rclone/fs.VersionSuffix=s3shelf' -o (Join-Path $payload "rclone-s3-$arch.exe") .
+            if ($LASTEXITCODE -ne 0) { throw "Could not build the S3 transfer component for $arch." }
+            & $go list -mod=readonly -modfile $moduleFile -deps -f '{{with .Module}}{{if not .Main}}{{.Dir}}{{end}}{{end}}' .
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list rclone dependencies.' }
+        }
+        $goRoot = & $go env GOROOT
+        $licenseRoots = (@($goRoot) + @($modules) | Where-Object { $_ } | Sort-Object -Unique)
+        foreach ($directory in $licenseRoots) {
+            foreach ($notice in Get-ChildItem -LiteralPath $directory -File | Where-Object { $_.Name -match '^(license|licence|copying|notice|patents|third[-_]party[-_]notices)(\.|$)' }) {
+                $hash = (Get-FileHash -LiteralPath $notice.FullName).Hash
+                if ($seenNotices.ContainsKey($hash)) { continue }
+                $seenNotices[$hash] = $true
+                Add-Content -LiteralPath $notices -Value "`n$($notice.Name)`n" -Encoding UTF8
+                Get-Content -LiteralPath $notice.FullName -Raw | Add-Content -LiteralPath $notices -Encoding UTF8
+            }
+        }
+    } finally {
+        Pop-Location
+        foreach ($variable in $savedGoEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($variable, $savedGoEnvironment[$variable])
+        }
+    }
     $files = Get-ChildItem -LiteralPath $payload -File | Sort-Object Name
     $list = Join-Path $scratch 'payload.nsh'
     $files | ForEach-Object { '!insertmacro PayloadFile "' + $_.Name + '"' } | Set-Content -LiteralPath $list -Encoding ASCII

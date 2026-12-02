@@ -31,6 +31,7 @@ namespace S3Shelf
         private BrowserPane active;
         private List<Connection> connections = new List<Connection>();
         private CancellationTokenSource transfer;
+        internal bool TransferActive => transfer != null;
         private bool closeWhenIdle;
         private bool transfersVisible;
         private bool changingConnections;
@@ -72,9 +73,10 @@ namespace S3Shelf
             toolbar.Paint += (sender, args) => { using (var pen = new Pen(Theme.Line)) args.Graphics.DrawLine(pen, 0, toolbar.Height - 1, toolbar.Width, toolbar.Height - 1); };
 
             history.AccessibleName = "当前会话传输历史";
-            history.Columns.Add("操作", 70);
-            history.Columns.Add("对象", 370);
-            history.Columns.Add("进度", 180);
+            history.ShowItemToolTips = true;
+            history.Columns.Add("操作", 110);
+            history.Columns.Add("对象", 295);
+            history.Columns.Add("进度", 415);
             history.Columns.Add("状态", 200);
             var transferHeader = new TableLayoutPanel { Dock = DockStyle.Top, Height = 64, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1, Padding = new Padding(20, 0, 16, 0) };
             transferHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -87,7 +89,7 @@ namespace S3Shelf
             cancel.Anchor = AnchorStyles.Right;
             transferHeader.Controls.Add(transferTitle, 0, 0);
             transferHeader.Controls.Add(cancel, 1, 0);
-            transferEmpty.SetMessage(Glyph.Transfer, "暂无传输", "上传和下载任务会显示在这里。");
+            transferEmpty.SetMessage(Glyph.Transfer, "暂无传输", "上传、下载和 S3 → S3 任务会显示在这里。");
             transferPanel.Controls.Add(history);
             transferPanel.Controls.Add(transferEmpty);
             transferPanel.Controls.Add(transferHeader);
@@ -274,15 +276,18 @@ namespace S3Shelf
                     DecimalPlaces = 2, Increment = 0.1m, ThousandsSeparator = true };
                 AddSettingRows(appearancePage, ("外观", appearance));
                 AddSettingRows(cachePage, ("缓存时间（秒）", lifetime), ("空间上限（MiB）", capacity), ("缓存方式", disabled));
+                var concurrency = new NumericUpDown { Minimum = 1, Maximum = TransferPreferences.MaxConcurrency, Value = transferPreferences.Concurrency };
                 AddSettingRows(transferPage, ("全局限速（MiB/s）", limit), ("分片大小（MiB）", part),
-                    ("", Theme.Label("限速为 0 时不限速。设置从下一项传输生效。", true)));
-                dialog.Content(MakeSettingsTabs(("外观", appearancePage), ("详情缓存", cachePage), ("传输", transferPage)));
+                    ("S3 → S3 并发数", concurrency),
+                    ("", Theme.Label("并发数按任务计算，默认 4。限速为 0 时不限速。", true)));
+                dialog.Content(MakeSettingsTabs(("外观", appearancePage), ("详情缓存", cachePage), ("传输", transferPage),
+                    ("更新", new UpdateSettings())));
                 dialog.Confirm.Text = "保存";
                 dialog.Confirm.DialogResult = DialogResult.OK;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    var preferences = new TransferPreferences((int)part.Value, limit.Value);
+                    var preferences = new TransferPreferences((int)part.Value, limit.Value, (int)concurrency.Value);
                     preferences.Save();
                     transferPreferences = preferences;
                     InspectorCache.Configure(disabled.Checked ? 0 : (int)lifetime.Value, (int)capacity.Value);
@@ -296,7 +301,7 @@ namespace S3Shelf
 
         private static Control MakeSettingsTabs(params (string Label, Panel Page)[] tabs)
         {
-            var root = new Panel { Height = 163 };
+            var root = new Panel { Height = 203 };
             var content = Theme.Paint(new Panel { Dock = DockStyle.Fill }, Fill.Surface);
             var buttons = Theme.Paint(new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false,
                 Padding = new Padding(0, 0, 0, 7) }, Fill.Surface);
@@ -510,6 +515,23 @@ namespace S3Shelf
             catch (Exception ex) { ShowError(ex, "无法复制 S3 URI"); }
         }
 
+        internal async Task CopyToS3Async()
+        {
+            if (!active.HasBucket || transfer != null) return;
+            CopyLocation source;
+            try { source = new CopyLocation(active.CurrentConnection, active.Bucket, active.Prefix); }
+            catch (ArgumentException error) { ShowError(error, "无法复制"); return; }
+            var copy = RemoteCopyDialog.Show(this, source, connections);
+            if (copy == null || transfer != null) return;
+            ShowTransfers(true);
+            var target = copy.Target;
+            var preferences = transferPreferences;
+            await TrackTransferAsync("S3 → S3 · Copy", source.Display + " → " + target.Display,
+                (progress, token) => RemoteCopy.RunAsync(source, target, copy.Metadata, copy.PartMiB,
+                    copy.BytesPerSecond, preferences, progress, token));
+            await RefreshObjectAsync(target.Connection, target.Bucket, target.Prefix, null);
+        }
+
         private async Task UploadAsync()
         {
             var pane = active;
@@ -535,9 +557,11 @@ namespace S3Shelf
         {
             if (IsDisposed) return Task.CompletedTask;
             var panes = new[] { left, right }.Where(pane => pane != null);
-            InspectorCache.Invalidate(connection, bucket, key);
+            InspectorCache.Invalidate(connection, bucket, key, entireBucket: key == null);
             ListingCache.Invalidate(connection, bucket);
-            return Task.WhenAll(panes.Where(pane => pane.CurrentConnection == connection && pane.Bucket == bucket && pane.Prefix == prefix)
+            return Task.WhenAll(panes.Where(pane => pane.CurrentConnection == connection && pane.Bucket == bucket &&
+                (key != null ? pane.Prefix == prefix : pane.Prefix.StartsWith(prefix, StringComparison.Ordinal) ||
+                    prefix.StartsWith(pane.Prefix, StringComparison.Ordinal)))
                 .Select(pane => pane.RefreshAsync()));
         }
 
@@ -568,54 +592,61 @@ namespace S3Shelf
             }
         }
 
-        private async Task<bool> RunTransferAsync(string action, Connection connection, string bucket, string key,
-            Func<IAmazonS3, Action<long, long>, CancellationToken, Task> start)
+        private Task<bool> RunTransferAsync(string action, Connection connection, string bucket, string key,
+            Func<IAmazonS3, Action<long, long>, CancellationToken, Task> start) =>
+            TrackTransferAsync(action, "s3://" + bucket + "/" + key, async (update, token) =>
+            {
+                using (var client = connection.Open())
+                    await start(client, (current, total) => update("传输中", total > 0 ? $"{current:N0} / {total:N0} 字节" : $"{current:N0} 字节"), token);
+            });
+
+        private async Task<bool> TrackTransferAsync(string action, string path, Func<Action<string, string>, CancellationToken, Task> start)
         {
             if (transfer != null) return false;
             using (var request = new CancellationTokenSource())
+            using (var timer = new System.Windows.Forms.Timer { Interval = 200 })
             {
                 transfer = request;
                 UpdateCommands();
-                var item = new ListViewItem(new[] { action, "s3://" + bucket + "/" + key, "0 字节", "进行中" });
+                var item = new ListViewItem(new[] { action, path, "", "正在准备…" });
+                item.ToolTipText = path;
                 history.Items.Insert(0, item);
                 transferEmpty.Visible = false;
-                long currentBytes = 0;
-                long totalBytes = 0;
-                using (var timer = new System.Windows.Forms.Timer { Interval = 200 })
+                var gate = new object();
+                string stage = item.SubItems[3].Text;
+                string summary = "";
+                void UpdateProgress(bool running)
                 {
-                    void UpdateProgress()
+                    lock (gate)
                     {
-                        var current = Interlocked.Read(ref currentBytes);
-                        var total = Interlocked.Read(ref totalBytes);
-                        item.SubItems[2].Text = total > 0 ? $"{current:N0} / {total:N0} 字节" : $"{current:N0} 字节";
+                        item.SubItems[2].Text = summary;
+                        if (running) item.SubItems[3].Text = request.IsCancellationRequested ? "正在取消…" : stage;
                     }
-                    timer.Tick += (sender, args) => UpdateProgress();
-                    timer.Start();
-                    try
+                }
+                timer.Tick += (sender, args) => UpdateProgress(true);
+                timer.Start();
+                try
+                {
+                    await start((status, progress) =>
                     {
-                        using (var client = connection.Open())
-                            await start(client, (current, total) =>
-                            {
-                                Interlocked.Exchange(ref currentBytes, current);
-                                Interlocked.Exchange(ref totalBytes, total);
-                            }, request.Token);
-                        item.SubItems[3].Text = "已完成";
-                        return true;
-                    }
-                    catch (OperationCanceledException) when (request.IsCancellationRequested) { item.SubItems[3].Text = "已取消"; }
-                    catch (Exception ex)
-                    {
-                        item.SubItems[3].Text = Describe(ex);
-                        if (!closeWhenIdle) ShowError(ex, "传输失败");
-                    }
-                    finally
-                    {
-                        timer.Stop();
-                        transfer = null;
-                        UpdateProgress();
-                        UpdateCommands();
-                        if (closeWhenIdle) Close();
-                    }
+                        lock (gate) { stage = status; summary = progress; }
+                    }, request.Token);
+                    item.SubItems[3].Text = "已完成";
+                    return true;
+                }
+                catch (OperationCanceledException) when (request.IsCancellationRequested) { item.SubItems[3].Text = "已取消"; }
+                catch (Exception ex)
+                {
+                    item.SubItems[3].Text = Describe(ex);
+                    if (!closeWhenIdle) ShowError(ex, "传输失败");
+                }
+                finally
+                {
+                    timer.Stop();
+                    transfer = null;
+                    UpdateProgress(false);
+                    UpdateCommands();
+                    if (closeWhenIdle) Close();
                 }
             }
             return false;

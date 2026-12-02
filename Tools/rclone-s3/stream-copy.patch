@@ -1,0 +1,107 @@
+--- a/fs/march/march.go
++++ b/fs/march/march.go
+@@ -194,6 +194,9 @@
+ 	ci := fs.GetConfig(ctx)
+ 	fi := filter.GetConfig(ctx)
+ 	m.init(ctx)
++	if handled, err := m.shelfCopy(ctx); handled {
++		return err
++	}
+ 
+ 	srcDepth := ci.MaxDepth
+ 	if srcDepth < 0 {
+--- a/fs/accounting/stats.go
++++ b/fs/accounting/stats.go
+@@ -49,6 +49,8 @@
+ 	transferQueue         int
+ 	transferQueueSize     int64
+ 	listed                int64
++	shelfSourceListed     int64
++	shelfTargetListed     int64
+ 	renames               int64
+ 	renameQueue           int
+ 	renameQueueSize       int64
+@@ -132,6 +134,8 @@
+ 	out["updatedDirs"] = s.updatedDirs
+ 	out["renames"] = s.renames
+ 	out["listed"] = s.listed
++	out["shelfSourceListed"] = s.shelfSourceListed
++	out["shelfTargetListed"] = s.shelfTargetListed
+ 	out["elapsedTime"] = time.Since(s.startTime).Seconds()
+ 	out["serverSideCopies"] = s.serverSideCopies
+ 	out["serverSideCopyBytes"] = s.serverSideCopyBytes
+@@ -721,6 +725,18 @@
+ 	return s.listed
+ }
+ 
++// ShelfListed records entries consumed by s3Shelf's streaming Copy.
++func (s *StatsInfo) ShelfListed(source bool, count int64) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.listed += count
++	if source {
++		s.shelfSourceListed += count
++	} else {
++		s.shelfTargetListed += count
++	}
++}
++
+ // ResetCounters sets the counters (bytes, checks, errors, transfers, deletes, renames, listed) to 0 and resets lastError, fatalError and retryError
+ func (s *StatsInfo) ResetCounters() {
+ 	s.mu.Lock()
+@@ -739,6 +755,8 @@
+ 	s.updatedDirs = 0
+ 	s.renames = 0
+ 	s.listed = 0
++	s.shelfSourceListed = 0
++	s.shelfTargetListed = 0
+ 	s.startedTransfers = nil
+ 	s.oldDuration = 0
+ 
+--- a/backend/s3/s3.go
++++ b/backend/s3/s3.go
+@@ -2221,6 +2221,9 @@
+ 	if deref(resp.IsTruncated) && (resp.NextContinuationToken == nil || *resp.NextContinuationToken == "") {
+ 		return nil, nil, errors.New("s3 protocol error: received listing v2 with IsTruncated set and no NextContinuationToken. Should you be using `--s3-list-version 1`?")
+ 	}
++	if deref(resp.IsTruncated) && ls.req.ContinuationToken != nil && *ls.req.ContinuationToken == *resp.NextContinuationToken {
++		return nil, nil, errors.New("s3 protocol error: continuation token did not advance")
++	}
+ 	ls.req.ContinuationToken = resp.NextContinuationToken
+ 	return resp, nil, nil
+ }
+--- a/cmd/copy/copy.go
++++ b/cmd/copy/copy.go
+@@ -3,6 +3,8 @@
+ 
+ import (
+ 	"context"
++	"io"
++	"os"
+ 	"strings"
+ 
+ 	"github.com/rclone/rclone/cmd"
+@@ -112,9 +114,22 @@
+ 	},
+ 	Run: func(command *cobra.Command, args []string) {
+ 		cmd.CheckArgs(2, 2, command, args)
++		base := context.Background()
++		if os.Getenv("S3SHELF_CANCEL_STDIN") == "1" {
++			ctx, cancel := context.WithCancel(base)
++			defer cancel()
++			base = ctx
++			go func() {
++				_, _ = io.Copy(io.Discard, os.Stdin)
++				cancel()
++			}()
++		}
+ 		fsrc, srcFileName, fdst := cmd.NewFsSrcFileDst(args)
+ 		cmd.Run(true, true, command, func() error {
+-			ctx := context.Background()
++			ctx := base
++			if err := ctx.Err(); err != nil {
++				return err
++			}
+ 			close, err := operationsflags.ConfigureLoggers(ctx, fdst, command, &loggerOpt, loggerFlagsOpt)
+ 			if err != nil {
+ 				return err
