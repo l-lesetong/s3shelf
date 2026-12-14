@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -9,6 +10,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Amazon.Runtime;
+using Amazon.Runtime.CredentialManagement;
 
 namespace S3Shelf
 {
@@ -23,6 +26,9 @@ namespace S3Shelf
         {
             if (!Regex.IsMatch(bucket, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,254}\z"))
                 throw new ArgumentException("请输入有效的存储桶名称。");
+            // rclone on Windows turns backslashes into separators, changing the S3 key.
+            if (prefix.Contains("\\"))
+                throw new ArgumentException("Windows 复制不支持含反斜杠的前缀。请选择其他路径或使用 / 分隔目录。");
             if (prefix.Length > 0 && !prefix.EndsWith("/", StringComparison.Ordinal)) prefix += "/";
             if (prefix.Contains("\0") || (prefix.Length > 0 && prefix.Substring(0, prefix.Length - 1).Split('/')
                 .Any(part => part.Length == 0 || part == "." || part == "..")))
@@ -170,26 +176,34 @@ namespace S3Shelf
         {
             var connection = location.Connection;
             var endpoint = Connection.ParseEndpoint(connection.Endpoint);
-            var profile = connection.Authentication == Authentication.AwsProfile;
-            var region = connection.ResolveRegion(connection.FindProfile());
+            var (credentials, profile) = connection.ResolveAuthentication();
             var prefix = "RCLONE_CONFIG_" + alias.ToUpperInvariant() + "_";
             var env = start.EnvironmentVariables;
             env[prefix + "TYPE"] = "s3";
             env[prefix + "PROVIDER"] = endpoint == null ? "AWS" : "Other";
             env[prefix + "ENDPOINT"] = endpoint?.AbsoluteUri ?? "";
-            env[prefix + "REGION"] = region;
+            env[prefix + "REGION"] = connection.ResolveRegion(profile);
             env[prefix + "FORCE_PATH_STYLE"] = connection.PathStyle ? "true" : "false";
             env[prefix + "REQUESTER_PAYS"] = connection.Payer == null ? "false" : "true";
-            env[prefix + "ENV_AUTH"] = profile ? "true" : "false";
+            env[prefix + "ENV_AUTH"] = "false";
             env[prefix + "V2_AUTH"] = connection.Signature == S3Signature.V2 &&
                 connection.Authentication != Authentication.Anonymous ? "true" : "false";
-            if (profile) env[prefix + "PROFILE"] = connection.ProfileName;
-            if (connection.Authentication == Authentication.AccessKeys)
+            if (credentials is BasicAWSCredentials || credentials is SessionAWSCredentials)
             {
-                var credentials = connection.Credentials();
-                env[prefix + "ACCESS_KEY_ID"] = credentials[0];
-                env[prefix + "SECRET_ACCESS_KEY"] = credentials[1];
-                env[prefix + "SESSION_TOKEN"] = credentials[2];
+                // The Windows SDK Store can shadow a shared profile of the same name.
+                var keys = credentials.GetCredentials();
+                env[prefix + "ACCESS_KEY_ID"] = keys.AccessKey;
+                env[prefix + "SECRET_ACCESS_KEY"] = keys.SecretKey;
+                env[prefix + "SESSION_TOKEN"] = keys.Token ?? "";
+            }
+            else if (profile != null)
+            {
+                // Keep refreshable credentials live for long copies, including chained roles.
+                var shared = SharedProfileFiles(profile);
+                env["AWS_SHARED_CREDENTIALS_FILE"] = shared.FilePath;
+                env["AWS_CONFIG_FILE"] = shared.ConfigFilePath;
+                env[prefix + "ENV_AUTH"] = "true";
+                env[prefix + "PROFILE"] = profile.Name;
             }
             if (endpoint?.Scheme == Uri.UriSchemeHttps && connection.SkipTlsVerification)
                 alias += ",override.no_check_certificate=true";
@@ -199,6 +213,23 @@ namespace S3Shelf
                 alias += ",override.ca_cert='" + ca.Replace("'", "''") + "'";
             }
             return alias + ":" + location.Bucket + "/" + location.Prefix;
+        }
+
+        private static SharedCredentialsFile SharedProfileFiles(CredentialProfile profile)
+        {
+            var chain = new CredentialProfileStoreChain();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var current = profile;
+            while (true)
+            {
+                if (!(current.CredentialProfileStore is SharedCredentialsFile shared))
+                    throw new InvalidOperationException("S3 复制无法刷新 Windows SDK Store 中的配置「" + current.Name +
+                        "」。请将该配置及其来源配置保存在 AWS 共享配置文件中。");
+                var source = current.Options.SourceProfile;
+                if (string.IsNullOrEmpty(source)) return shared;
+                if (!seen.Add(current.Name) || !chain.TryGetProfile(source, out current))
+                    throw new InvalidOperationException("无法解析 AWS Profile「" + profile.Name + "」的来源配置。");
+            }
         }
 
         private static string QuoteArgument(string text) => "\"" + Regex.Replace(text, "(\\\\*)(\"|$)",

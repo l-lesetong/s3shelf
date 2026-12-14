@@ -56,25 +56,25 @@ namespace S3Shelf
             ProtectedCredentials = Convert.ToBase64String(ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser));
         }
 
-        internal AmazonS3Client Open()
+        internal (AWSCredentials Credentials, CredentialProfile Profile) ResolveAuthentication()
         {
-            var profile = FindProfile();
-            AWSCredentials credentials;
             if (Authentication == Authentication.AwsProfile)
             {
                 var chain = new CredentialProfileStoreChain();
-                if (profile == null || !AWSCredentialsFactory.TryGetAWSCredentials(profile, chain, out credentials))
+                if (!chain.TryGetProfile(ProfileName, out var profile) ||
+                    !AWSCredentialsFactory.TryGetAWSCredentials(profile, chain, out var credentials))
                     throw new InvalidOperationException("找不到可用的 AWS Profile「" + ProfileName + "」。");
+                return (credentials, profile);
             }
-            else if (Authentication == Authentication.Anonymous) credentials = new AnonymousAWSCredentials();
-            else
-            {
-                var fields = Credentials();
-                credentials = string.IsNullOrEmpty(fields[2])
-                    ? (AWSCredentials)new BasicAWSCredentials(fields[0], fields[1])
-                    : new SessionAWSCredentials(fields[0], fields[1], fields[2]);
-            }
+            if (Authentication == Authentication.Anonymous) return (new AnonymousAWSCredentials(), null);
+            var fields = Credentials();
+            if (string.IsNullOrEmpty(fields[2])) return (new BasicAWSCredentials(fields[0], fields[1]), null);
+            return (new SessionAWSCredentials(fields[0], fields[1], fields[2]), null);
+        }
 
+        internal AmazonS3Client Open()
+        {
+            var (credentials, profile) = ResolveAuthentication();
             var region = ResolveRegion(profile);
             var endpoint = string.IsNullOrWhiteSpace(Endpoint) ? null : ParseEndpoint(Endpoint.Trim());
             if (endpoint == null && !string.IsNullOrWhiteSpace(Endpoint))
@@ -98,14 +98,7 @@ namespace S3Shelf
             return new AmazonS3Client(credentials, config);
         }
 
-        internal string ProfileName => string.IsNullOrWhiteSpace(Profile) ? "default" : Profile.Trim();
-
-        internal CredentialProfile FindProfile()
-        {
-            if (Authentication != Authentication.AwsProfile) return null;
-            var chain = new CredentialProfileStoreChain();
-            return chain.TryGetProfile(ProfileName, out var profile) ? profile : null;
-        }
+        private string ProfileName => string.IsNullOrWhiteSpace(Profile) ? "default" : Profile.Trim();
 
         internal string ResolveRegion(CredentialProfile profile) =>
             new[] { Region, Environment.GetEnvironmentVariable("AWS_REGION"),
