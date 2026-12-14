@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace S3Shelf
@@ -42,6 +43,30 @@ namespace S3Shelf
             };
             input.LostFocus += (sender, args) => StopEdit();
             SetLocation(null, "");
+        }
+
+        internal static (string Bucket, string Prefix) ParseLocation(string entered, string currentBucket)
+        {
+            var bucket = currentBucket;
+            var prefix = entered;
+            if (entered.StartsWith("s3://", StringComparison.OrdinalIgnoreCase))
+            {
+                var address = entered.Substring(5);
+                var separator = address.IndexOf('/');
+                if (address.StartsWith("arn:", StringComparison.Ordinal))
+                {
+                    const string accessPoint = @"\Aarn:[^:/\s]+:(s3|s3-object-lambda|s3-outposts):[^:/\s]*:[^:/\s]+:" +
+                        @"(accesspoint/[^/\s]+|outpost/[^/\s]+/accesspoint/[^/\s]+)(?=/|\z)";
+                    var match = Regex.Match(address, accessPoint);
+                    if (!match.Success) throw new ArgumentException("请输入完整的 S3 访问点 ARN。");
+                    separator = match.Length;
+                }
+                bucket = separator < 0 ? address : address.Substring(0, separator);
+                prefix = separator < 0 || separator == address.Length ? "" : address.Substring(separator + 1);
+            }
+            if (string.IsNullOrWhiteSpace(bucket)) throw new ArgumentException("请输入存储桶名称或访问点 ARN。");
+            if (prefix.Length > 0 && !prefix.EndsWith("/", StringComparison.Ordinal)) prefix += "/";
+            return (bucket, prefix);
         }
 
         internal void SetLocation(string bucket, string prefix)

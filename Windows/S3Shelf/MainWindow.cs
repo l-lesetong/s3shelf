@@ -178,9 +178,6 @@ namespace S3Shelf
         {
             ShowTransfers(false);
             if (right != null) { ClosePane(active); return; }
-            var source = left.CurrentConnection;
-            var bucket = left.Bucket;
-            var prefix = left.Prefix;
             var newPane = new BrowserPane(this);
             right = newPane;
             browser.Panel2.Controls.Add(newPane);
@@ -188,10 +185,7 @@ namespace S3Shelf
             browser.SplitterDistance = Math.Max(browser.Panel1MinSize, (browser.ClientSize.Width - browser.SplitterWidth) / 2);
             UpdatePaneFocus();
             UpdateCommands();
-            await newPane.SetConnectionsAsync(connections, source);
-            if (!newPane.IsDisposed && newPane.CurrentConnection == source && bucket != null &&
-                (newPane.Bucket != bucket || newPane.Prefix != prefix))
-                await newPane.OpenAsync(bucket, prefix);
+            await newPane.InitializeSplitAsync(left);
         }
 
         internal void ClosePane(BrowserPane pane)

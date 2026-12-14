@@ -363,6 +363,19 @@ namespace S3Shelf
             if (selected != previous) await ConnectAsync(selected);
         }
 
+        internal Task InitializeSplitAsync(BrowserPane source)
+        {
+            if (!source.HasBucket) return ConnectAsync(source.connection);
+
+            // Open the initial location before yielding so later user navigation always wins.
+            connection = source.connection;
+            bucketNames = source.bucketNames;
+            nextBucket = source.nextBucket;
+            bucketCursors.UnionWith(source.bucketCursors);
+            var opening = OpenAsync(source.bucket, source.prefix);
+            return source.bucketBusy ? Task.WhenAll(opening, LoadBucketsAsync(nextBucket != null)) : opening;
+        }
+
         private async Task ConnectAsync(Connection selected)
         {
             bucketListing.Cancel(); bucketListing.Dispose(); bucketListing = new CancellationTokenSource();
@@ -513,16 +526,16 @@ namespace S3Shelf
         private Task GoAsync(string entered)
         {
             if (connection == null) return Task.CompletedTask;
-            var targetBucket = bucket;
-            if (entered.StartsWith("s3://", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var separator = entered.IndexOf('/', 5);
-                targetBucket = separator < 0 ? entered.Substring(5) : entered.Substring(5, separator - 5);
-                entered = separator < 0 ? "" : entered.Substring(separator + 1);
+                var location = PathBar.ParseLocation(entered, bucket);
+                return OpenAsync(location.Bucket, location.Prefix);
             }
-            if (string.IsNullOrWhiteSpace(targetBucket)) return Task.CompletedTask;
-            if (entered.Length > 0 && !entered.EndsWith("/", StringComparison.Ordinal)) entered += "/";
-            return OpenAsync(targetBucket, entered);
+            catch (ArgumentException error)
+            {
+                window.ShowError(error, "无法打开路径");
+                return Task.CompletedTask;
+            }
         }
 
         private string DisplayKey(ObjectEntry entry)
